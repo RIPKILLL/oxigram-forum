@@ -40,6 +40,84 @@ pub struct PeerSummary {
     pub photo_id: Option<String>,
 }
 
+/// A forum topic row, as the topic strip shows it.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicRow {
+    pub id: i32,
+    pub title: String,
+    pub unread: i32,
+    pub closed: bool,
+    pub pinned: bool,
+    pub icon_color: i32,
+}
+
+/// Topics of a forum group; error when the chat is not a forum.
+pub async fn forum_topics(tg: &Telegram, peer_id: i64) -> Result<Vec<TopicRow>, UiError> {
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    let request = tl::functions::messages::GetForumTopics {
+        peer: (&peer).into(),
+        q: None,
+        offset_date: 0,
+        offset_id: 0,
+        offset_topic: 0,
+        limit: 100,
+    };
+    let result = handles.client.invoke(&request).await?;
+    let topics = match result {
+        tl::enums::messages::ForumTopics::Topics(list) => list.topics,
+    };
+    let mut rows: Vec<TopicRow> = topics
+        .into_iter()
+        .filter_map(|topic| match topic {
+            tl::enums::ForumTopic::Topic(topic) => Some(TopicRow {
+                id: topic.id,
+                title: topic.title,
+                unread: topic.unread_count,
+                closed: topic.closed,
+                pinned: topic.pinned,
+                icon_color: topic.icon_color,
+            }),
+            tl::enums::ForumTopic::Deleted(_) => None,
+        })
+        .collect();
+    // The General topic is always there, even when the server left it out.
+    if !rows.iter().any(|topic| topic.id == 1) {
+        rows.insert(0, TopicRow {
+            id: 1,
+            title: crate::tr!("General"),
+            unread: 0,
+            closed: false,
+            pinned: false,
+            icon_color: 0,
+        });
+    }
+    Ok(rows)
+}
+
+/// One page of a forum topic, newest first: `messages.getReplies` scoped to
+/// the topic's root message (General is 1; a plain history fallback covers a
+/// server that does not answer getReplies for it).
+pub async fn topic_history(
+    tg: &Telegram,
+    peer_id: i64,
+    topic_id: i32,
+    before_id: Option<i32>,
+    limit: usize,
+) -> Result<Vec<MessageRow>, UiError> {
+    let rows = replies(tg, peer_id, topic_id, before_id, limit).await?;
+    if topic_id != 1 || !rows.is_empty() {
+        return Ok(rows);
+    }
+    let all = history(tg, peer_id, before_id, limit.max(20)).await?;
+    Ok(all
+        .into_iter()
+        .filter(|row| row.topic_id.unwrap_or(1) == 1)
+        .take(limit)
+        .collect())
+}
+
 /// The dialog list as it was last seen, for an instant first paint.
 pub async fn cached_dialogs(tg: &Telegram) -> Result<Vec<DialogRow>, UiError> {
     let Handles { db, .. } = tg.handles().await?;
@@ -104,9 +182,22 @@ pub async fn cached_history(
     before_id: Option<i32>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, UiError> {
+    cached_topic_history(tg, peer_id, None, before_id, limit).await
+}
+
+/// Like `cached_history`, restricted to one forum topic when set.
+pub async fn cached_topic_history(
+    tg: &Telegram,
+    peer_id: i64,
+    topic_id: Option<i32>,
+    before_id: Option<i32>,
+    limit: usize,
+) -> Result<Vec<MessageRow>, UiError> {
     let Handles { db, .. } = tg.handles().await?;
     let limit = limit.clamp(1, MAX_HISTORY_PAGE);
-    with_db(&db, |conn| cache::load_messages(conn, peer_id, before_id, limit))
+    with_db(&db, |conn| {
+        cache::load_topic_messages(conn, peer_id, topic_id, before_id, limit)
+    })
 }
 
 /// Fetches messages older than `before_id` from Telegram, newest first, and
@@ -244,6 +335,7 @@ pub async fn send_message(
     peer_id: i64,
     text: &str,
     reply_to: Option<i32>,
+    topic: Option<i32>,
 ) -> Result<MessageRow, UiError> {
     let text = text.trim();
     if text.is_empty() {
@@ -257,6 +349,9 @@ pub async fn send_message(
     let peer = resolve_peer(&handles, peer_id).await?;
     // **bold**, __italic__, `code`… as typed in Telegram Desktop.
     let (plain, entities) = crate::markup::parse(text);
+    // In a forum, addressing the topic's root message is what files a plain
+    // message under that topic. General (1) needs nothing.
+    let reply_to = reply_to.or(topic.filter(|id| *id != 1));
     let message = grammers_client::message::InputMessage::new()
         .text(plain)
         .fmt_entities(entities)
@@ -266,6 +361,9 @@ pub async fn send_message(
     // The short update for a sent message carries no reply header.
     if row.reply_to_id.is_none() {
         row.reply_to_id = reply_to;
+    }
+    if row.topic_id.is_none() {
+        row.topic_id = topic.filter(|id| *id != 1);
     }
     with_db(&handles.db, |conn| {
         cache::save_messages(conn, std::slice::from_ref(&row))
@@ -1339,6 +1437,18 @@ pub fn message_row(message: &Message, peer_id: i64) -> MessageRow {
         buttons: buttons(message),
         grouped_id: message.grouped_id().map(|id| id.to_string()),
         reply_to_id: message.reply_to_message_id(),
+        // Forum: the topic root this message is filed under.
+        topic_id: match &message.raw {
+            tl::enums::Message::Message(raw) => match &raw.reply_to {
+                Some(tl::enums::MessageReplyHeader::Header(header))
+                    if header.forum_topic || header.reply_to_top_id.is_some() =>
+                {
+                    header.reply_to_top_id.or(header.reply_to_msg_id)
+                }
+                _ => None,
+            },
+            _ => None,
+        },
         entities: if message.action().is_some() {
             Vec::new()
         } else {

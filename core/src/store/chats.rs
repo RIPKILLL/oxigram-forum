@@ -99,6 +99,9 @@ pub struct MessageRow {
     pub reactions: Vec<Reaction>,
     /// The message this one answers, in the same chat.
     pub reply_to_id: Option<i32>,
+    /// Forum topic (`top_msg_id`) this message belongs to; `None` means the
+    /// General topic (1) or a chat that is not a forum.
+    pub topic_id: Option<i32>,
     /// A channel post's comments: how many there are, 0 when it has no
     /// discussion group.
     pub comments: i32,
@@ -276,6 +279,7 @@ pub const SCHEMA: &str = "
         grouped_id TEXT,
         reactions TEXT NOT NULL,
         reply_to_id INTEGER,
+        topic_id INTEGER,
         entities TEXT NOT NULL,
         web TEXT,
         duration INTEGER NOT NULL,
@@ -466,7 +470,7 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
     {
         let mut stmt = tx.prepare(
             "INSERT OR REPLACE INTO messages
-             VALUES (?1, ?2, ?3, enc(?4), ?5, enc(?6), ?7, ?8, ?9, ?10, ?11, enc(?12), ?13, ?14, ?15, ?16, ?17, enc(?18), enc(?19), ?20, ?21)",
+             VALUES (?1, ?2, ?3, enc(?4), ?5, enc(?6), ?7, ?8, ?9, ?10, ?11, enc(?12), ?13, ?14, ?15, ?16, ?17, ?18, enc(?19), enc(?20), ?21, ?22)",
         )?;
         for row in rows {
             stmt.execute(params![
@@ -487,6 +491,7 @@ pub fn save_messages(conn: &mut Connection, rows: &[MessageRow]) -> rusqlite::Re
                 row.grouped_id,
                 encode_reactions(&row.reactions),
                 row.reply_to_id,
+                row.topic_id,
                 to_json(&row.entities),
                 row.web.as_ref().map(|web| serde_json::to_string(web).unwrap_or_default()),
                 row.duration,
@@ -558,13 +563,27 @@ pub fn load_messages(
     before_id: Option<i32>,
     limit: usize,
 ) -> rusqlite::Result<Vec<MessageRow>> {
+    load_topic_messages(conn, peer_id, None, before_id, limit)
+}
+
+/// Like `load_messages`, restricted to one forum topic when `topic_id` is set.
+/// Messages without a topic count as the General topic (1).
+pub fn load_topic_messages(
+    conn: &Connection,
+    peer_id: i64,
+    topic_id: Option<i32>,
+    before_id: Option<i32>,
+    limit: usize,
+) -> rusqlite::Result<Vec<MessageRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, peer_id, sender_id, dec(sender_name), date, dec(text), kind, outgoing, edited,
-                image_w, image_h, dec(file_name), file_size, playable, grouped_id, reactions, reply_to_id, dec(entities), dec(web), duration, comments
-         FROM messages WHERE peer_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+                image_w, image_h, dec(file_name), file_size, playable, grouped_id, reactions, reply_to_id, dec(entities), dec(web), duration, comments, topic_id
+         FROM messages WHERE peer_id = ?1 AND id < ?2
+           AND (?4 IS NULL OR COALESCE(topic_id, 1) = ?4)
+         ORDER BY id DESC LIMIT ?3",
     )?;
     stmt.query_map(
-        params![peer_id, before_id.unwrap_or(i32::MAX), limit as i64],
+        params![peer_id, before_id.unwrap_or(i32::MAX), limit as i64, topic_id],
         |row| {
             Ok(MessageRow {
                 id: row.get(0)?,
@@ -590,6 +609,7 @@ pub fn load_messages(
                     .and_then(|text| serde_json::from_str(&text).ok()),
                 duration: row.get(19)?,
                 comments: row.get(20)?,
+                topic_id: row.get(21)?,
                 waveform: Vec::new(),
                 sender_photo: None,
                 track: String::new(),
@@ -649,6 +669,7 @@ mod tests {
             grouped_id: None,
             reactions: Vec::new(),
             reply_to_id: None,
+            topic_id: None,
             comments: 0,
             entities: Vec::new(),
             web: None,

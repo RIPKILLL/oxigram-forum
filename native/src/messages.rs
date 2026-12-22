@@ -7,7 +7,7 @@ use oxigram_core::store::chats::{Entity, MessageRow};
 use oxigram_core::{tr, trn};
 use slint::{ModelRc, SharedString, VecModel};
 
-use crate::{App, AppWindow, DialogItem, format, run, tg, ui, with_app};
+use crate::{App, AppWindow, DialogItem, format, run, tg, topics, ui, with_app};
 
 /// What the next sent text does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -252,7 +252,9 @@ fn send_text(text: SharedString) {
     if text.trim().is_empty() {
         return;
     }
-    let Some(Some((peer, compose, thread))) = with_app(|app| app.chat.map(|peer| (peer, app.compose, app.thread))) else {
+    let Some(Some((peer, compose, thread, forum))) =
+        with_app(|app| app.chat.map(|peer| (peer, app.compose, app.thread, topics::is_forum())))
+    else {
         return;
     };
     if let Some(ui) = ui() {
@@ -290,12 +292,16 @@ fn send_text(text: SharedString) {
             );
         }
         Compose::Reply(_) | Compose::None => {
+            // Forum: plain messages are filed into the open topic; in a
+            // comment thread the root message is the reply target.
             let reply_to = match compose {
                 Compose::Reply(id) => Some(id),
-                _ => thread,
+                _ if !forum => thread,
+                _ => None,
             };
+            let topic = if forum { thread } else { None };
             run(
-                async move { chats::send_message(tg(), peer, &text, reply_to).await },
+                async move { chats::send_message(tg(), peer, &text, reply_to, topic).await },
                 move |sent| {
                     with_app(|app| match sent {
                         Ok(row) => app.add_message(row),

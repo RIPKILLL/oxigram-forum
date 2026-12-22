@@ -539,6 +539,7 @@ mod tests {
             buttons: Vec::new(),
             grouped_id: None,
             reply_to_id: None,
+            topic_id: None,
             entities: Vec::new(),
             web: None,
             reactions: Vec::new(),

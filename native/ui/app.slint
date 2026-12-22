@@ -3623,6 +3623,11 @@ export component AppWindow inherits Window {
     in property <string> pinned-title;
     in property <string> pinned-text;
     callback open-pinned();
+
+    // Forum topics: the group's topic strip and the topic that is open
+    in property <bool> chat-forum;
+    in property <[FolderTab]> topic-tabs;
+    callback pick-topic(int);
     callback want-sender-avatar(int);
     callback reveal-spoiler(int);
 
@@ -4698,6 +4703,14 @@ export component AppWindow inherits Window {
                         y: parent.height - 1px;
                         height: 1px;
                         background: Theme.border;
+                    }
+                }
+
+                // Forum groups: a strip of topics above the messages.
+                if root.chat-forum && root.topic-tabs.length > 0: FolderTabs {
+                    tabs: root.topic-tabs;
+                    pick(index) => {
+                        root.pick-topic(index);
                     }
                 }
 

@@ -40,6 +40,7 @@ mod sending;
 mod settings;
 mod signin;
 mod single;
+mod topics;
 mod tray;
 mod typing;
 mod update;
@@ -462,6 +463,7 @@ fn main() {
     contacts::wire(&ui);
     profile::wire(&ui);
     pinned::wire(&ui);
+    topics::wire(&ui);
     picker::wire(&ui);
     ui.on_want_sender_avatar(request_sender_avatar);
     ui.on_reveal_spoiler(|id| {
@@ -571,6 +573,7 @@ fn forget_view() {
         app.avatar_pending.clear();
         app.replies.clear();
         app.pinned = pinned::Pinned::default();
+        topics::reset();
         app.revealed_spoilers.clear();
         app.nav_history = ChatHistory::default();
         app.selected.clear();
@@ -742,6 +745,7 @@ fn wire_main(ui: &AppWindow) {
             app.thumbs.clear();
             app.selected.clear();
             app.pinned = pinned::Pinned::default();
+            topics::reset();
             app.revealed_spoilers.clear();
             if let Some(ui) = app.ui.upgrade() {
                 ui.set_select_mode(false);
@@ -1141,6 +1145,7 @@ fn navigate_chat(forward: bool) {
 
 fn open_chat_internal(peer: i64, target: Option<i32>, record_history: bool) {
     pictures::close_viewer();
+    topics::reset();
     let Some((generation, unread_after)) = with_app(|app| {
         if record_history {
             app.nav_history.visit(peer, target);
@@ -1239,48 +1244,128 @@ fn open_chat_internal(peer: i64, target: Option<i32>, record_history: bool) {
         && unread_count >= HISTORY_PAGE as i32
     {
         search::load_unread_window(peer, read_inbox, generation);
+    } else if with_app(|app| app.dialog(peer).is_some_and(|d| d.kind == "group")).unwrap_or(false) {
+        // A group may be a forum: topics are fetched before any history, so
+        // the chat does not flash the mixed feed first.
+        topics::load(peer, generation, jump_after);
     } else {
-        run(
-            async move { chats::cached_history(tg(), peer, None, HISTORY_PAGE).await },
-            move |cached| {
-                with_app(|app| {
-                    if app.generation != generation {
-                        return;
-                    }
-                    if let Ok(mut rows) = cached {
-                        rows.reverse();
-                        app.set_messages_at(rows, jump_after);
-                    }
-                });
-                run(
-                    async move { chats::history(tg(), peer, None, HISTORY_PAGE).await },
-                    move |fresh| {
-                        with_app(|app| {
-                            if app.generation != generation {
-                                return;
-                            }
-                            app.history_loading = false;
-                            match fresh {
-                                Ok(mut rows) => {
-                                    app.history_done = rows.len() < HISTORY_PAGE;
-                                    rows.reverse();
-                                    app.set_messages_at(rows, jump_after);
-                                }
-                                Err(err) => app.chat_error(&err),
-                            }
-                            if let Some(ui) = app.ui.upgrade() {
-                                ui.set_history_loading(false);
-                            }
-                        });
-                    },
-                );
-            },
-        );
+        load_history(peer, generation, jump_after);
     }
     // Opening a chat reads it, as in the official apps.
     if unread {
         mark_read(peer);
     }
+}
+
+/// Loads the open chat's history: cache first (instant), then Telegram.
+pub(crate) fn load_history(peer: i64, generation: u64, jump_after: Option<i32>) {
+    run(
+        async move { chats::cached_history(tg(), peer, None, HISTORY_PAGE).await },
+        move |cached| {
+            with_app(|app| {
+                if app.generation != generation {
+                    return;
+                }
+                if let Ok(mut rows) = cached {
+                    rows.reverse();
+                    app.set_messages_at(rows, jump_after);
+                }
+            });
+            run(
+                async move { chats::history(tg(), peer, None, HISTORY_PAGE).await },
+                move |fresh| {
+                    with_app(|app| {
+                        if app.generation != generation {
+                            return;
+                        }
+                        app.history_loading = false;
+                        match fresh {
+                            Ok(mut rows) => {
+                                app.history_done = rows.len() < HISTORY_PAGE;
+                                rows.reverse();
+                                app.set_messages_at(rows, jump_after);
+                            }
+                            Err(err) => app.chat_error(&err),
+                        }
+                        if let Some(ui) = app.ui.upgrade() {
+                            ui.set_history_loading(false);
+                        }
+                    });
+                },
+            );
+        },
+    );
+}
+
+/// Switches the open forum group to `topic_id`: clears the view and loads
+/// that topic's messages, cache first then Telegram (`messages.getReplies`).
+pub(crate) fn open_forum_topic(peer: i64, topic_id: i32) {
+    pictures::close_viewer();
+    let Some(Some(generation)) = with_app(|app| {
+        if app.chat != Some(peer) {
+            return None;
+        }
+        app.thread = Some(topic_id);
+        app.generation += 1;
+        app.messages.clear();
+        app.message_model.set_vec(Vec::new());
+        app.thumbs.clear();
+        app.replies.clear();
+        app.revealed_spoilers.clear();
+        app.selected.clear();
+        app.history_done = false;
+        app.history_loading = true;
+        app.compose = messages::Compose::None;
+        if let Some(ui) = app.ui.upgrade() {
+            ui.set_select_mode(false);
+            app.search.reset(&ui);
+            ui.set_bar_mode(SharedString::new());
+            ui.set_selecting_id(-1);
+            ui.set_chat_error(SharedString::new());
+            ui.set_history_loading(true);
+            ui.invoke_scroll_to_bottom();
+        }
+        Some(app.generation)
+    }) else {
+        return;
+    };
+    topics::refresh(Some(topic_id));
+    run(
+        async move { chats::cached_topic_history(tg(), peer, Some(topic_id), None, HISTORY_PAGE).await },
+        move |cached| {
+            with_app(|app| {
+                if app.generation != generation {
+                    return;
+                }
+                if let Ok(mut rows) = cached {
+                    rows.reverse();
+                    app.set_messages(rows);
+                }
+            });
+            run(
+                async move { chats::topic_history(tg(), peer, topic_id, None, HISTORY_PAGE).await },
+                move |fresh| {
+                    with_app(|app| {
+                        if app.generation != generation {
+                            return;
+                        }
+                        app.history_loading = false;
+                        match fresh {
+                            Ok(mut rows) => {
+                                app.history_done = rows.len() < HISTORY_PAGE;
+                                rows.reverse();
+                                app.set_messages(rows);
+                            }
+                            Err(err) => app.chat_error(&err),
+                        }
+                        if let Some(ui) = app.ui.upgrade() {
+                            ui.set_history_loading(false);
+                        }
+                    });
+                },
+            );
+        },
+    );
 }
 
 fn mark_read(peer: i64) {
@@ -1298,7 +1383,7 @@ fn mark_read(peer: i64) {
 }
 
 fn load_older() {
-    let Some(Some((peer, before, thread, generation))) = with_app(|app| {
+    let Some(Some((peer, before, thread, forum, generation))) = with_app(|app| {
         if app.history_loading || app.history_done {
             return None;
         }
@@ -1308,13 +1393,16 @@ fn load_older() {
         if let Some(ui) = app.ui.upgrade() {
             ui.set_history_loading(true);
         }
-        Some((peer, before, app.thread, app.generation))
+        Some((peer, before, app.thread, topics::is_forum(), app.generation))
     }) else {
         return;
     };
     run(
         async move {
             match thread {
+                Some(thread_id) if forum => {
+                    chats::topic_history(tg(), peer, thread_id, Some(before), HISTORY_PAGE).await
+                }
                 Some(thread_id) => chats::replies(tg(), peer, thread_id, Some(before), HISTORY_PAGE).await,
                 None => chats::history(tg(), peer, Some(before), HISTORY_PAGE).await,
             }
@@ -1901,11 +1989,16 @@ impl App {
                     if open && !message.outgoing {
                         read_now = Some(message.peer_id);
                     }
-                    let in_thread = self.thread.is_some_and(|t| {
-                        self.chat == Some(message.peer_id)
-                            && message.reply_to_id != Some(t)
-                            && message.id != t
-                    });
+                    let in_thread = if topics::is_forum() && self.chat == Some(message.peer_id) {
+                        self.thread
+                            .is_some_and(|t| message.topic_id.unwrap_or(1) != t)
+                    } else {
+                        self.thread.is_some_and(|t| {
+                            self.chat == Some(message.peer_id)
+                                && message.reply_to_id != Some(t)
+                                && message.id != t
+                        })
+                    };
                     if !in_thread {
                         self.add_message(message);
                     }

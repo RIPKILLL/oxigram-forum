@@ -29,37 +29,8 @@ jobs:
             features: ""
             formats: nsis
             glob: "*.exe"
-          - os: windows-latest
-            name: windows-x86
-            target: i686-pc-windows-msvc
-            features: ""
-            formats: nsis
-            glob: "*.exe"
-          # Cross-compiled on the x64 runner (its Visual Studio has the ARM64 tools).
-          - os: windows-latest
-            name: windows-arm64
-            target: aarch64-pc-windows-msvc
-            features: ""
-            formats: nsis
-            glob: "*.exe"
-          - os: macos-latest
-            name: macos-apple-silicon
-            target: aarch64-apple-darwin
-            # Apple Silicon Macs start at macOS 11.
-            macos-min: "11.0"
-            features: ""
-            formats: dmg
-            glob: "*.dmg"
-          - os: macos-latest
-            name: macos-intel
-            target: x86_64-apple-darwin
-            # Intel Macs from High Sierra on: AVFoundation's player and video
-            # output (10.8), NSUserNotification (10.8), winit and Rust's std
-            # (10.12) all exist there.
-            macos-min: "10.13"
-            features: ""
-            formats: dmg
-            glob: "*.dmg"
+          # Forum-topics build: Windows x64 only (other targets trimmed to save
+          # runner time).
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -124,113 +95,8 @@ jobs:
           path: out/*
           if-no-files-found: error
 
-  # Linux is built inside Debian 11, so the binaries need only glibc 2.31:
-  # they start on Ubuntu 20.04+, Debian 11+, ALT p10+, Fedora 33+ and the like
-  # (built on the Ubuntu 22.04 runner it needed glibc 2.35).
-  build-linux:
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            name: linux-x64
-            target: x86_64-unknown-linux-gnu
-            arch-dir: x86_64-linux-gnu
-            apprun: AppRun-x86_64
-          - os: ubuntu-24.04-arm
-            name: linux-arm64
-            target: aarch64-unknown-linux-gnu
-            arch-dir: aarch64-linux-gnu
-            apprun: AppRun-aarch64
-    runs-on: ${{ matrix.os }}
-    container: debian:bullseye
-    env:
-      # No FUSE inside the container: AppImage tools unpack themselves instead.
-      APPIMAGE_EXTRACT_AND_RUN: 1
-    steps:
-      - name: Install build dependencies
-        run: |
-          # Bullseye is end of life: its packages moved to archive.debian.org.
-          rm -f /etc/apt/sources.list.d/*
-          printf '%s\n' \
-            'deb http://archive.debian.org/debian bullseye main' \
-            'deb http://archive.debian.org/debian bullseye-updates main' \
-            'deb http://archive.debian.org/debian-security bullseye-security main' \
-            > /etc/apt/sources.list
-          apt-get -o Acquire::Check-Valid-Until=false update
-          apt-get install -y --no-install-recommends ca-certificates curl git \
-            build-essential pkg-config file wget xz-utils \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev \
-            libfontconfig1-dev libfreetype6-dev libgl1-mesa-dev libegl1-mesa-dev \
-            libgtk-3-dev libayatana-appindicator3-dev \
-            libdbus-1-dev libasound2-dev libssl-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-
-      - uses: actions/checkout@v6
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
-          key: ${{ matrix.target }}-bullseye
-
-      - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
-
-      - name: Build
-        run: cargo build --release --locked -p oxigram-native --target ${{ matrix.target }} --features gstreamer
-
-      # AppImage extra library paths match the target architecture.
-      - name: AppImage library paths
-        if: matrix.arch-dir != 'x86_64-linux-gnu'
-        shell: bash
-        run: sed -i 's|/usr/lib/x86_64-linux-gnu/|/usr/lib/${{ matrix.arch-dir }}/|g' native/Cargo.toml
-
-      # Packages the binary built above; cargo packager takes no --features.
-      - name: Package
-        working-directory: native
-        shell: bash
-        run: |
-          chmod 755 "$HOME/.cache/.cargo-packager/AppImage/${{ matrix.apprun }}" 2>/dev/null || true
-          if ! cargo packager --release --target ${{ matrix.target }} --formats deb,appimage; then
-            chmod 755 "$HOME/.cache/.cargo-packager/AppImage/${{ matrix.apprun }}" 2>/dev/null || true
-            rm -rf ../target/packager/.cargo-packager/appimage/oxigram-native.AppDir
-            cargo packager --release --target ${{ matrix.target }} --formats appimage
-          fi
-
-      - name: Collect installers
-        shell: bash
-        run: |
-          shopt -s extglob nullglob
-          mkdir -p out
-          cd target/packager
-          for f in *.{deb,AppImage}; do cp "$f" "../../out/oxigram-${{ matrix.name }}-$f"; done
-          ls -l ../../out
-
-      # The plain binary, no package manager: same shared libraries as the
-      # .deb, and the `portable` marker keeps the data next to it.
-      - name: Portable archive
-        shell: bash
-        run: |
-          mkdir -p portable
-          cp target/${{ matrix.target }}/release/oxigram-native portable/Oxigram
-          printf 'Oxigram keeps its data in this folder.\n' > portable/portable
-          tar -czf out/oxigram-${{ matrix.name }}-portable.tar.gz -C portable .
-          ls -l out
-
-      - uses: actions/upload-artifact@v6
-        with:
-          name: oxigram-${{ matrix.name }}
-          path: out/*
-          if-no-files-found: error
-
   release:
-    needs: [build, build-linux]
+    needs: [build]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
