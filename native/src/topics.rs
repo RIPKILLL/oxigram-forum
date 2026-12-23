@@ -41,6 +41,49 @@ pub fn wire(window: &AppWindow) {
         let Some(peer) = with_app(|app| app.chat).flatten() else { return };
         crate::open_forum_topic(peer, id);
     });
+    window.on_topic_new_created(|title| {
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return;
+        }
+        let Some(Some((peer, generation))) =
+            with_app(|app| app.chat.map(|peer| (peer, app.generation)))
+        else {
+            return;
+        };
+        run(
+            async move { chats::create_forum_topic(tg(), peer, &title).await },
+            move |created| {
+                let Ok(id) = created else {
+                    crate::menus::toast(&crate::tr!("Could not create the topic"));
+                    return;
+                };
+                // Refresh the strip from the server, then open the new topic.
+                run(
+                    async move { chats::forum_topics(tg(), peer).await },
+                    move |topics| {
+                        let open = with_app(|app| {
+                            if app.chat != Some(peer) || app.generation != generation {
+                                return false;
+                            }
+                            if let Ok(rows) = topics {
+                                STATE.with(|state| {
+                                    let mut state = state.borrow_mut();
+                                    state.rows = rows;
+                                    state.forum = true;
+                                });
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                        if open {
+                            crate::open_forum_topic(peer, id);
+                        }
+                    },
+                );
+            },
+        );
+    });
 }
 
 /// Probes whether `peer` is a forum group: if so, fills the strip and opens

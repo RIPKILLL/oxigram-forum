@@ -96,6 +96,50 @@ pub async fn forum_topics(tg: &Telegram, peer_id: i64) -> Result<Vec<TopicRow>, 
     Ok(rows)
 }
 
+/// Creates a topic in a forum group; returns the new topic's ID (the ID of
+/// its first, service message).
+pub async fn create_forum_topic(
+    tg: &Telegram,
+    peer_id: i64,
+    title: &str,
+) -> Result<i32, UiError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(UiError::new("TOPIC_TITLE", "the topic title is empty"));
+    }
+    let handles = tg.handles().await?;
+    let peer = resolve_peer(&handles, peer_id).await?;
+    // Any non-zero ID works; Telegram only deduplicates retries.
+    let random_id = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64))
+        ^ peer_id;
+    let request = tl::functions::messages::CreateForumTopic {
+        title_missing: false,
+        peer: (&peer).into(),
+        title: title.to_owned(),
+        icon_color: None,
+        icon_emoji_id: None,
+        random_id,
+        send_as: None,
+    };
+    let updates = handles.client.invoke(&request).await?;
+    let list = match updates {
+        tl::enums::Updates::Updates(list) => list.updates,
+        tl::enums::Updates::Combined(list) => list.updates,
+        _ => Vec::new(),
+    };
+    for update in list {
+        if let tl::enums::Update::NewChannelMessage(update) = update
+            && let tl::enums::Message::Service(service) = update.message
+            && matches!(service.action, tl::enums::MessageAction::TopicCreate(_))
+        {
+            return Ok(service.id);
+        }
+    }
+    Err(UiError::new("TOPIC_CREATE", "Telegram did not return the new topic"))
+}
+
 /// One page of a forum topic, newest first: `messages.getReplies` scoped to
 /// the topic's root message (General is 1; a plain history fallback covers a
 /// server that does not answer getReplies for it).

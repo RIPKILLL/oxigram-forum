@@ -9,7 +9,7 @@ use oxigram_core::actions::{self, ComposerMedia};
 use oxigram_core::tr;
 use slint::{Image, Model, ModelRc, SharedString, VecModel};
 
-use crate::{AppWindow, PickerItem, PickerRow, format, menus, messages::Compose, run, tg, ui, with_app};
+use crate::{AppWindow, PickerItem, PickerRow, format, menus, messages::Compose, run, tg, topics, ui, with_app};
 
 const EMOJI: &[&str] = &[
     "😀", "😂", "😊", "😍", "🥰", "😎", "🤔", "🤨", "🙃", "😅", "🥹", "😭", "😴", "😡", "👍", "👎",
@@ -193,7 +193,7 @@ fn pick(index: i32) {
     let Some(asset) = PICKER.with(|picker| picker.borrow().assets.get(index).cloned()) else {
         return;
     };
-    let Some(Some((peer, generation, reply))) = with_app(|app| {
+    let Some(Some((peer, generation, reply, topic))) = with_app(|app| {
         let window = app.ui.upgrade()?;
         if !window.get_chat_can_post()
             || !window.get_picker_open()
@@ -205,13 +205,14 @@ fn pick(index: i32) {
             Compose::Reply(id) => Some(id),
             _ => None,
         };
+        let topic = if topics::is_forum() { app.thread } else { None };
         window.set_picker_open(false);
-        Some((app.chat?, app.generation, reply))
+        Some((app.chat?, app.generation, reply, topic))
     }) else {
         return;
     };
     run(
-        async move { actions::send_picker_media(tg(), peer, reply, &asset).await },
+        async move { actions::send_picker_media(tg(), peer, reply, topic, &asset).await },
         move |result| match result {
             Ok(row) => with_app(|app| {
                 if app.generation == generation && app.chat == Some(peer) {

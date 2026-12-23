@@ -393,6 +393,8 @@ pub struct OutgoingFile {
     pub name: String,
     pub caption: String,
     pub reply_to: Option<i32>,
+    /// Forum topic (top message ID) to file the upload under.
+    pub topic: Option<i32>,
     /// Send a picture compressed as a photo rather than as a file.
     pub as_photo: bool,
     /// Ties upload progress events to this file.
@@ -433,10 +435,13 @@ pub async fn send_file_with_thumb(
     };
 
     let (caption, entities) = crate::markup::parse(file.caption.trim());
+    // A forum topic is addressed as a reply to its root message; General (1)
+    // needs nothing.
+    let reply_to = file.reply_to.or(file.topic.filter(|id| *id != 1));
     let message = InputMessage::new()
         .text(caption)
         .fmt_entities(entities)
-        .reply_to(file.reply_to);
+        .reply_to(reply_to);
     let message = if file.as_photo {
         message.photo(uploaded)
     } else if let Some((seconds, w, h)) = file.video {
@@ -458,7 +463,7 @@ pub async fn send_file_with_thumb(
     } else {
         message.document(uploaded)
     };
-    send_and_cache(&handles, file.peer_id, peer, message).await
+    send_and_cache(&handles, file.peer_id, peer, message, file.topic).await
 }
 
 async fn send_and_cache(
@@ -466,9 +471,13 @@ async fn send_and_cache(
     peer_id: i64,
     peer: PeerRef,
     message: grammers_client::message::InputMessage,
+    topic: Option<i32>,
 ) -> Result<MessageRow, UiError> {
     let sent = handles.client.send_message(peer, message).await?;
-    let row = chats::message_row(&sent, peer_id);
+    let mut row = chats::message_row(&sent, peer_id);
+    if row.topic_id.is_none() {
+        row.topic_id = topic.filter(|id| *id != 1);
+    }
     with_db(&handles.db, |conn| cache::save_messages(conn, std::slice::from_ref(&row)))?;
     Ok(row)
 }
@@ -559,6 +568,7 @@ pub async fn send_picker_media(
     tg: &Telegram,
     peer_id: i64,
     reply_to: Option<i32>,
+    topic: Option<i32>,
     media: &ComposerMedia,
 ) -> Result<MessageRow, UiError> {
     let handles = tg.handles().await?;
@@ -577,9 +587,9 @@ pub async fn send_picker_media(
         query: None,
     };
     let message = grammers_client::message::InputMessage::new()
-        .reply_to(reply_to)
+        .reply_to(reply_to.or(topic.filter(|id| *id != 1)))
         .media(document);
-    send_and_cache(&handles, peer_id, peer, message).await
+    send_and_cache(&handles, peer_id, peer, message, topic).await
 }
 
 /// Uploads `bytes` to Telegram, reporting progress under `token`.
@@ -672,6 +682,7 @@ pub async fn send_album(
     items: Vec<AlbumItem>,
     caption: &str,
     reply_to: Option<i32>,
+    topic: Option<i32>,
 ) -> Result<Vec<MessageRow>, UiError> {
     use grammers_client::media::{Attribute, InputMedia};
 
@@ -700,6 +711,8 @@ pub async fn send_album(
         let file = file.ok_or_else(|| UiError::new("UPLOAD_FAILED", "the upload is gone"))?;
         let mut media = InputMedia::new();
         if index == 0 {
+            // The album's first item carries the reply / forum topic.
+            let reply_to = reply_to.or(topic.filter(|id| *id != 1));
             media = media.caption(caption.clone()).fmt_entities(entities.clone()).reply_to(reply_to);
         }
         media = if item.as_photo {
@@ -726,7 +739,13 @@ pub async fn send_album(
     let rows: Vec<MessageRow> = sent
         .iter()
         .flatten()
-        .map(|message| chats::message_row(message, peer_id))
+        .map(|message| {
+            let mut row = chats::message_row(message, peer_id);
+            if row.topic_id.is_none() {
+                row.topic_id = topic.filter(|id| *id != 1);
+            }
+            row
+        })
         .collect();
     with_db(&handles.db, |conn| cache::save_messages(conn, &rows))?;
     Ok(rows)

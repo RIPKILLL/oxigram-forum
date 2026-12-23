@@ -3628,6 +3628,8 @@ export component AppWindow inherits Window {
     in property <bool> chat-forum;
     in property <[FolderTab]> topic-tabs;
     callback pick-topic(int);
+    in-out property <bool> topic-new-open;
+    callback topic-new-created(string);
     callback want-sender-avatar(int);
     callback reveal-spoiler(int);
 
@@ -4706,11 +4708,38 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Forum groups: a strip of topics above the messages.
-                if root.chat-forum && root.topic-tabs.length > 0: FolderTabs {
-                    tabs: root.topic-tabs;
-                    pick(index) => {
-                        root.pick-topic(index);
+                // Forum groups: a strip of topics above the messages, with a
+                // "+ Topic" button that opens the create dialog.
+                if root.chat-forum && root.topic-tabs.length > 0: HorizontalLayout {
+                    FolderTabs {
+                        tabs: root.topic-tabs;
+                        horizontal-stretch: 1;
+                        pick(index) => {
+                            root.pick-topic(index);
+                        }
+                    }
+                    Rectangle {
+                        width: 96px;
+                        background: new-topic-touch.has-hover ? Theme.hover : Theme.raised;
+                        new-topic-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.topic-new-open = true;
+                            }
+                        }
+                        Text {
+                            text: root.topic-new-open ? "" : @tr("+ Topic");
+                            color: Theme.accent;
+                            font-size: 14px * Theme.scale;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Theme.border;
+                        }
                     }
                 }
 
@@ -6526,6 +6555,46 @@ export component AppWindow inherits Window {
                     color: Theme.text;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // ---- New forum topic
+    if root.topic-new-open: Modal {
+        width: root.width;
+        height: root.height;
+        title: @tr("New topic");
+        close => {
+            root.topic-new-open = false;
+        }
+        topic-title := Field {
+            placeholder: @tr("Topic title");
+            accepted(text) => {
+                root.topic-new-open = false;
+                if text != "" {
+                    root.topic-new-created(text);
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Button {
+                kind: "ghost";
+                text: @tr("Cancel");
+                width: 110px;
+                clicked => {
+                    root.topic-new-open = false;
+                }
+            }
+            Button {
+                text: @tr("Create");
+                width: 110px;
+                enabled: topic-title.text != "";
+                clicked => {
+                    root.topic-new-open = false;
+                    root.topic-new-created(topic-title.text);
                 }
             }
         }
